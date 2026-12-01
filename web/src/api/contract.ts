@@ -326,7 +326,11 @@ export interface FinishMeetingResponse {
   meeting: MeetingRow;
 }
 
-/** POST /meetings/:id/transcription-token → `TranscriptionToken` */
+/**
+ * POST /meetings/:id/transcription-token compatibility contract. An
+ * OpenRouter deployment answers `ai_route_not_allowed`, which makes the
+ * current recorder use `/audio-chunk`.
+ */
 export const transcriptionTokenInput = z
   .object({
     // The microphone wants near-field noise reduction; system audio none.

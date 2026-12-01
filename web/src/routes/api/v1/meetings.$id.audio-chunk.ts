@@ -19,7 +19,7 @@ const fields = z
   .strict();
 
 // The chunked fallback: multipart `file` (WAV, ≤ 30 s) plus the segment's
-// fields. The audio goes to OpenAI through the Gateway and is never stored.
+// fields. The audio goes to an OpenAI model through OpenRouter and is never stored.
 export const Route = createFileRoute("/api/v1/meetings/$id/audio-chunk")({
   server: {
     handlers: {

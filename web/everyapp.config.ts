@@ -3,13 +3,10 @@ import { defineEveryApp } from "@every-app/sdk";
 // defineEveryApp types the manifest; the Worker reads it back as
 // env.EVERYAPP_MANIFEST.
 export default defineEveryApp({
-  // The app was "talk" until 2026-11. previousIds makes the deploy rename the
-  // registered app in place: same Worker (every-<org>-talk), same D1 and R2,
-  // and talk.<base> keeps working (page loads redirect here; the desktop
-  // app's bearer calls are served there). Removing "talk" stops serving that
-  // hostname and signs out desktop apps that signed in on it.
+  // This installation is new. The upstream migration-only `previousIds:
+  // ["talk"]` is intentionally absent so a Gateway with no legacy Talk app
+  // can create Scribe cleanly.
   id: "scribe",
-  previousIds: ["talk"],
   name: "Scribe",
   description:
     "AI meeting notes: records meetings from your Mac, transcribes them live and writes the notes.",
@@ -27,8 +24,7 @@ export default defineEveryApp({
     // purpose: in everyapp 0.3.0-rc.14 a production build names the bucket
     // "every-hosted--sentinel--<binding>" until deploy rewrites it, and
     // Cloudflare refuses capitals in a bucket name. The real bucket is
-    // every-talk--updates either way (resources are named after the Worker,
-    // which keeps its first name through the rename to "scribe").
+    // every-scribe--updates (resources are named after the new Worker).
     r2: ["updates"],
   },
   // A shared meeting page: anyone with the unguessable link reads it. The
@@ -50,20 +46,14 @@ export default defineEveryApp({
   ],
   providers: [
     {
-      id: "openai",
-      why: "Transcribes meetings live (Realtime) and writes the notes.",
+      id: "openrouter",
+      why: "Runs OpenAI audio transcription and note writing through OpenRouter.",
     },
   ],
   ai: {
-    // The one chat model the notes are written with (the Gateway's OpenAI
-    // seed); src/server/notes.ts reads it back from env.EVERYAPP_MANIFEST.
-    // First the notes model, then the model of the chunked-transcription
-    // fallback (/v1/audio/transcriptions, an inference route).
-    models: ["gpt-6-luna", "gpt-4o-mini-transcribe"],
-    // Minting a Realtime client secret for the Mac app is not an inference
-    // route: the operator also allows it with
-    //   echo "/v1/realtime/client_secrets" | everyapp secret set AI_PROXY_EXTRA_ROUTES
-    routes: ["/v1/realtime/client_secrets"],
+    // First the notes model, then the audio model used for near-live chunks.
+    // Both are OpenAI models addressed through OpenRouter's model catalog.
+    models: ["openai/gpt-6-luna", "openai/gpt-audio-mini"],
   },
   capabilities: {
     members: { access: "read", why: "Shows who can see team notes." },

@@ -2,13 +2,13 @@
 
 A meeting recorder for Every App: a macOS desktop app records a meeting, transcribes it live, and a web app turns the transcript into notes that stay private unless you share them. The project is OpenScribe; the product is called Scribe.
 
-Kept from the old name, Talk: the Worker's name and what is named after it (the D1 database and the `every-talk--updates` bucket), the `talk.<base>` hostname, which keeps working beside `scribe.<base>` (the app id was `talk` until 2026-11; `previousIds` in `web/everyapp.config.ts`), and the `@talk/ui` package name. The desktop and helper sections below describe the Mac app as it was before it moved to every-app/every-app.
+The `@talk/ui` package name remains from the old Talk name. This branch installs `scribe` as a new app without the upstream migration-only `previousIds` flag. The desktop and helper sections below describe the Mac app as it was before it moved to every-app/every-app.
 
 ## Architecture
 
 ```
 Google Calendar ──(held token)──┐
-OpenAI (Realtime, chat) ──(key)─┤
+OpenRouter (OpenAI models) ─(key)┤
                                 ▼
                      ┌────────────────────┐
                      │  Every App Gateway  │  sign-in, identity, keys, OAuth
@@ -18,27 +18,27 @@ OpenAI (Realtime, chat) ──(key)─┤
                      │  web/  (Worker+D1)  │  meetings, transcripts, notes, sharing,
                      │  app id: scribe     │  /api/v1 for the desktop app, update feed
                      └─────────▲──────────┘
-       HTTPS, bearer token     │                    ▲  WebSocket, ephemeral key
-      ┌────────────────────────┴───────────────┐    │
+       HTTPS, bearer token + WAV chunks        │
+      ┌────────────────────────────────────────┴┐
       │ desktop/ Talk.app (Electron)            │    │
       │  renderer: window, notepad, transcript  │    │
       │  main: sign-in, tray, reminders, updates│    │
       │        │ JSON lines over stdio          │    │
-      │  talk-helper (Swift, mac/): mic + system│────┘ audio straight to OpenAI
-      │  audio, Realtime, segments, call detect │
+      │  talk-helper (Swift, mac/): mic + system│
+      │  audio, chunked segments, call detect   │
       └─────────────────────────────────────────┘
 ```
 
 - **web/** is an Every App app (TanStack Start on a Worker, D1 through drizzle). It holds all data and every key-bearing call. It serves the browser (shared links, browser access) and `/api/v1`, which the desktop app calls, plus the private update feed.
 - **The Mac app** (`desktop/` and `mac/` below) moved to every-app/every-app as `apps/desktop` (Every App for Mac; this app's part of it is the Scribe feature). The helper is now `everyapp-helper`, and its links are `everyapp://scribe/record`. Its side of this spec is `apps/desktop/docs/scribe.md` there.
 - **desktop/** is the Mac app: Electron, a React renderer built from `packages/ui`, and a main process that owns sign-in (tokens encrypted with safeStorage), the tray, calendar reminders, call prompts and updates. It never holds an API key. It calls `web/` over HTTPS with a bearer token.
-- **mac/** holds `talk-helper`, a headless Swift process inside Talk.app (`Contents/MacOS/talk-helper`). The app drives it over stdin/stdout (`apps/desktop/docs/desktop-plan.md` "Helper protocol (v1)" in every-app/every-app). It captures the mic and system audio, streams them to OpenAI with a short-lived key the Worker mints, posts transcript segments to `web/`, and watches which apps use the mic to detect calls. TCC charges its capture to Talk.app.
-- Audio is never uploaded to the Worker and never stored. Only text leaves the Mac.
+- **mac/** holds `talk-helper`, a headless Swift process inside Talk.app (`Contents/MacOS/talk-helper`). The app drives it over stdin/stdout (`apps/desktop/docs/desktop-plan.md` "Helper protocol (v1)" in every-app/every-app). It captures the mic and system audio, posts short in-memory WAV chunks to `web/`, and watches which apps use the mic to detect calls. TCC charges its capture to Talk.app.
+- Audio is uploaded only for transcription and is never stored. The Worker forwards each chunk to an OpenAI audio model through OpenRouter, keeps the text, and drops the bytes.
 - The SwiftUI menu-bar app that came first is retired. An installed copy is left on disk to delete by hand.
 
 ## How the Mac app signs in: Sign in with Every App
 
-The person types the **app URL**, the one they use in the browser (`https://scribe.<base>`; `https://talk.<base>`, its address until 2026-11, still works and is what the desktop app builds from a Gateway address today). The Mac app signs in through the Gateway as an OAuth public client and gets a token bound to this one app. The platform side is `docs/design/native-sign-in.md` on private-every-app's `feature/native-sign-in` branch; this is Scribe's side of it.
+The person types the **app URL**, the one they use in the browser (`https://scribe.<base>`). The Mac app signs in through the Gateway as an OAuth public client and gets a token bound to this one app. The platform side is `docs/design/native-sign-in.md` on private-every-app's `feature/native-sign-in` branch; this is Scribe's side of it.
 
 The flow (RFC 8252 native app, PKCE, no scope):
 
@@ -46,7 +46,7 @@ The flow (RFC 8252 native app, PKCE, no scope):
 2. **Register once per install.** `POST` the registration endpoint as a public client: `token_endpoint_auth_method: "none"`, `redirect_uris: ["http://127.0.0.1/callback"]` (loopback, any port), `client_name: "Talk for Mac"`. Keep the `client_id` in the Keychain. Later, a Client ID Metadata Document on our own domain puts a verified name on the consent page.
 3. **Authorize** in the system browser with `code_challenge` (S256), a one-use `state` and `resource={origin}`. No `scope`: the binding is by resource. Cloudflare Access and the Gateway's consent page are ordinary web pages, so Access is no obstacle here. The browser comes back to the loopback listener with the code.
 4. **Exchange** at the token endpoint with the verifier and the same `resource`: an access token good for an hour and a refresh token (30 days sliding, rotated on use).
-5. **Call** `https://scribe.<base>/api/v1/...` (or the `talk.<base>` it signed in on) with `Authorization: Bearer <access token>`. The perimeter checks the audience is this host, re-reads the connection, and mints the usual identity: `chan: "api"`, `act.sub: "oauth:<id>"`, `scopes: ["*"]`. The app sees the member who consented. Refresh before expiry or on a 401; `invalid_grant` means sign in again.
+5. **Call** `https://scribe.<base>/api/v1/...` with `Authorization: Bearer <access token>`. The perimeter checks the audience is this host, re-reads the connection, and mints the usual identity: `chan: "api"`, `act.sub: "oauth:<id>"`, `scopes: ["*"]`. The app sees the member who consented. Refresh before expiry or on a 401; `invalid_grant` means sign in again.
 6. **Sign out** revokes the refresh token. The person can also revoke it under Settings → Connections; removal, deactivation and 30 idle days end it too.
 
 Scribe's Worker changes nothing for this: its routes read the person with the SDK, so a PAT today and the native token later look the same. The API is plain route files under `/api/v1`, not server functions, because the Gateway admits only same-origin `fetch` to `/_serverFn/*`.
@@ -92,8 +92,8 @@ The Mac helper and the desktop window both call these; the desktop window uses n
 | `DELETE /api/v1/meetings/:id`                                                         | owner only; the transcript, notes, jottings and links go with it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `PUT /api/v1/meetings/:id/jottings`                                                   | owner only, any status: `{ markdown, updatedAt? }` (ISO, when typed; default now; a future time counts as now) → `{ jottings, applied }`. A save older than the stored one is ignored (`applied: false`), so debounced saves may arrive out of order                                                                                                                                                                                                                                                                                                                                                               |
 | `PUT /api/v1/meetings/:id/notes`                                                      | owner only: `{ markdown }` → `{ notes }`, sets `editedAt`. 409 `busy` while recording or writing the notes. A template rewrite replaces the edit                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `POST /api/v1/meetings/:id/transcription-token`                                       | `{ source?: "mic" \| "system" \| "mixed", language? }` → `{ value, expiresAt, model, sampleRate }`; 503 with the Gateway's setup sentence when OpenAI isn't set up                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `POST /api/v1/meetings/:id/audio-chunk`                                               | the fallback: multipart `file` (WAV, ≤ 30 s, ≤ 25 MB) + `seq`, `startedMs`, `endedMs`, `speaker?`, `language?` → `{ segment }`; the Worker forwards the audio to `/v1/audio/transcriptions` through the Gateway (model `gpt-4o-mini-transcribe`), stores the text and drops the audio                                                                                                                                                                                                                                                                                                                              |
+| `POST /api/v1/meetings/:id/transcription-token`                                       | compatibility route for the current Mac recorder; answers 403 `ai_route_not_allowed` so it uses chunked transcription                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `POST /api/v1/meetings/:id/audio-chunk`                                               | multipart `file` (WAV, ≤ 30 s, ≤ 5 MB) + `seq`, `startedMs`, `endedMs`, `speaker?`, `language?` → `{ segment }`; the Worker sends base64 audio to OpenRouter's Responses API (model `openai/gpt-audio-mini`), stores the returned text and drops the audio                                                                                                                                                                                                                                                                                                                                                         |
 | `POST /api/v1/meetings/:id/segments`                                                  | a bare array or `{ segments }` of `{ seq, startedMs, endedMs, speaker, text }`; at most 500 per post (400 `invalid_body` saying so above that: send a longer backlog in several posts). A post is stored whole or not at all; a `seq` already stored is skipped                                                                                                                                                                                                                                                                                                                                                    |
 | `POST /api/v1/meetings/:id/finish`                                                    | stop; the Worker writes the notes from the jottings, the transcript and the template in the background (`waitUntil`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `POST /api/v1/meetings/:id/share` → `{ link: { id, url } }`, `DELETE …/share/:linkId` | make or revoke a public link (owner only)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -157,24 +157,22 @@ When the notes are written the template is pinned on the meeting, so a later cha
 
 Google Calendar is read-only through the Gateway's `google-workspace` client, scope `calendar.readonly`. The manifest declares exactly that scope, in an optional feature (`features.calendar`), so Scribe opens without Google.
 
-## Live transcription
+## Near-live transcription
 
-1. On start, the Mac app asks the Worker for a transcription token. The Worker posts through the Gateway to OpenAI: `POST /api/ai/openai/v1/realtime/client_secrets` with `session.type: "transcription"`, PCM 24 kHz, model `gpt-live-transcribe`, `turn_detection: null`, `expires_after: 7200 s` (the API's maximum). The answer is `{ value: "ek_…", expires_at }`; the key is good for that one session type only.
-2. The Mac app opens `wss://api.openai.com/v1/realtime?intent=transcription` with `Authorization: Bearer ek_…`, sends `session.update`, then `input_audio_buffer.append` with base64 PCM16 24 kHz. Client-side voice detection commits a turn after 600 ms of silence or at 30 s (Scrawl's rule). Text arrives as `conversation.item.input_audio_transcription.delta` and `…completed`.
-3. Two sessions: one for the microphone (speaker `me`), one for system audio (speaker `them`). That gives speaker labels for free, at twice the transcription cost. One mixed session is the cheaper option.
-4. Segments are posted to the Worker every ten seconds and on stop. Past 2 hours the Mac app asks for a new key and reconnects.
-5. Finish: the Worker reads the segments and the jottings and asks OpenAI chat completions (through the Gateway, model from `ai.models`) for notes in Markdown, shaped by the meeting's template (see Templates). It saves them to `notes`, pins the template, and marks the meeting `done`.
+1. On start, the current Mac app asks the Worker for a transcription token. The compatibility route answers `ai_route_not_allowed`, which activates the recorder's existing chunked path. OpenRouter does not expose OpenAI's Realtime client-secret WebSocket flow.
+2. Client-side voice detection cuts each microphone (`me`) and system-audio (`them`) stream at a turn end, with a maximum of 30 seconds. The app uploads the in-memory WAV to `POST /api/v1/meetings/:id/audio-chunk`.
+3. The Worker base64-encodes the WAV and calls OpenRouter's `/api/v1/responses` through the Gateway, using `openai/gpt-audio-mini`. It reads only the transcript text and drops the audio bytes.
+4. The Worker stores the returned segment with its side (`me` or `them`). Two streams preserve the existing speaker labels at twice the transcription cost of one mixed stream.
+5. Finish: the Worker reads the segments and the jottings and asks `openai/gpt-6-luna` through OpenRouter chat completions for notes in Markdown, shaped by the meeting's template. It saves them to `notes`, pins the template, and marks the meeting `done`.
 
-**Verified against the platform:** `/v1/realtime/client_secrets` is not an inference route, so it needs both the manifest's `ai.routes: ["/v1/realtime/client_secrets"]` and the operator's Gateway setting `AI_PROXY_EXTRA_ROUTES` covering it (`echo "/v1/realtime/client_secrets" | everyapp secret set AI_PROXY_EXTRA_ROUTES`). Only `openai` supports extra routes. Note the Mac app's `/me` and `/upcoming` decoders are lenient, so the shapes above may grow fields. The route streams through the proxy unread, which is what we want. The setting is required once the manifest has `ai.routes`, so the app shows Needs setup until it's set.
-
-**Fallback** (built, `POST /api/v1/meetings/:id/audio-chunk`): when the transcription-token route answers `ai_route_not_allowed`, the Mac app sends 30-second WAV chunks to the Worker, which forwards them to `/v1/audio/transcriptions` (an inference route, always allowed) and discards the audio. Near-live, no key on the Mac at all, one more hop.
+The Gateway holds `OPENROUTER_API_KEY`; neither the Worker nor the Mac app receives it. Scribe no longer needs `OPENAI_API_KEY` or `AI_PROXY_EXTRA_ROUTES`.
 
 ## Sharing and visibility
 
 - **Private** (default): the owner alone.
 - **Team**: every member of the workspace who can open Scribe (`org_id`). Filing a meeting in a team folder makes it team too. The Gateway's groups decide who can open the app, but an app can't read groups (the SDK has `listMembers()` only), so a finer unit than the workspace is a platform gap.
 - **Team link**: a team meeting's own page, `https://scribe.<base>/meetings/<id>`, which the share menu offers to copy while the meeting is team. It is no credential: the Gateway signs the reader in and `getMeeting` (`meetingVisibleTo`) decides, so it opens for the workspace's members only and stops opening when the meeting goes back to private. Anyone else gets "You can't open this meeting", the same page for a private, deleted or unknown id.
-- **Public link**: an unguessable token, `https://scribe.<base>/s/<token>` (an older `talk.<base>` link redirects to it), read-only notes and transcript, `noindex`. Revoke deletes access at once; a meeting can have several links. Who can open an app host's public route is Access's business too: `public` routes are let through.
+- **Public link**: an unguessable token, `https://scribe.<base>/s/<token>`, read-only notes and transcript, `noindex`. Revoke deletes access at once; a meeting can have several links. Who can open an app host's public route is Access's business too: `public` routes are let through.
 - **Later**: private sharing by email with a one-time code to people outside the workspace.
 
 ## Permissions (macOS)

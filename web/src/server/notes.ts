@@ -54,34 +54,44 @@ export async function generateNotes(
       );
       return;
     }
-    const ai = createGatewayFetch({ env, for: request });
-    const response = await ai(`${aiBaseUrl("openai")}/chat/completions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        model: notesModel(),
-        messages: buildNotesMessages({
-          title,
-          instructions: template.instructions,
-          transcript,
-          jottings,
-          attendees,
-        }),
-      }),
+    const markdown = await writeNotes(request, {
+      title,
+      instructions: template.instructions,
+      transcript,
+      jottings,
+      attendees,
     });
-    const refused = await gatewayRefusal(response);
-    if (refused) throw new Error(`${refused.code}: ${refused.message}`);
-    if (!response.ok) throw new Error(`OpenAI answered ${response.status}`);
-    const body = (await response.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const markdown = body.choices?.[0]?.message?.content?.trim();
-    if (!markdown) throw new Error("OpenAI answered no content");
     await saveNotes(meetingId, markdown, notesModel(), template.id);
   } catch (error) {
     console.error("[notes] failed", meetingId, error);
     await markFailed(meetingId);
   }
+}
+
+type NotesInput = Parameters<typeof buildNotesMessages>[0];
+
+async function writeNotes(
+  request: Request,
+  input: NotesInput,
+): Promise<string> {
+  const ai = createGatewayFetch({ env, for: request });
+  const response = await ai(`${aiBaseUrl("openrouter")}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: notesModel(),
+      messages: buildNotesMessages(input),
+    }),
+  });
+  const refused = await gatewayRefusal(response);
+  if (refused) throw new Error(`${refused.code}: ${refused.message}`);
+  if (!response.ok) throw new Error(`OpenRouter answered ${response.status}`);
+  const body = (await response.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  const markdown = body.choices?.[0]?.message?.content?.trim();
+  if (!markdown) throw new Error("OpenRouter answered no content");
+  return markdown;
 }
 
 /**

@@ -12,7 +12,10 @@ const h = vi.hoisted(() => ({
   db: null as unknown,
   pending: [] as Promise<unknown>[],
   ai: { status: 200, content: "## Notes\nWritten." },
+  refusal: null as null | { code: string; message: string; status: number },
   prompts: [] as { role: string; content: string }[][],
+  aiUrls: [] as string[],
+  aiRequests: [] as { url: string; init: RequestInit }[],
 }));
 vi.mock("@/db", () => ({
   get db() {
@@ -31,9 +34,11 @@ const users: Record<string, { id: string; orgId: string; email: string }> = {
 vi.mock("@every-app/sdk/server", () => ({
   getEveryAppUser: async (request: Request) =>
     users[request.headers.get("x-test-user") ?? ""] ?? null,
-  aiBaseUrl: () => "https://ai.test/v1",
-  gatewayRefusal: async () => null,
-  createGatewayFetch: () => async (_url: string, init: { body: string }) => {
+  aiBaseUrl: (provider: string) => `https://ai.test/${provider}/v1`,
+  gatewayRefusal: async () => h.refusal,
+  createGatewayFetch: () => async (url: string, init: { body: string }) => {
+    h.aiUrls.push(url);
+    h.aiRequests.push({ url, init });
     h.prompts.push(JSON.parse(init.body).messages);
     return Response.json(
       { choices: [{ message: { content: h.ai.content } }] },
@@ -119,7 +124,10 @@ beforeAll(async () => {
 
 beforeEach(() => {
   h.ai = { status: 200, content: "## Notes\nWritten." };
+  h.refusal = null;
   h.prompts = [];
+  h.aiUrls = [];
+  h.aiRequests = [];
 });
 
 async function newMeeting(who: Who, title: string, startsAt?: string) {
@@ -556,6 +564,7 @@ describe("meetings", () => {
 
   it("keep the earlier notes and template when a rewrite fails", async () => {
     const id = await finished("alice", "Retro");
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     h.ai.status = 500;
     await call(meetingById, "PATCH", "alice", {
       params: { id },
@@ -570,6 +579,61 @@ describe("meetings", () => {
       template: { id: "general" },
       notes: { markdown: "## Notes\nWritten." },
     });
+    expect(logged).toHaveBeenCalledWith(
+      "[notes] failed",
+      id,
+      expect.objectContaining({ message: "OpenRouter answered 500" }),
+    );
+    logged.mockRestore();
+  });
+
+  it("writes a fixed note without calling AI when the meeting is empty", async () => {
+    const id = await newMeeting("alice", "Silent");
+    await call(finishRoute, "POST", "alice", { params: { id } });
+    await settle();
+    expect(h.aiRequests).toEqual([]);
+    expect(
+      (await call(meetingById, "GET", "alice", { params: { id } })).body
+        .meeting,
+    ).toMatchObject({
+      status: "done",
+      notes: { markdown: "_No speech was transcribed._" },
+    });
+  });
+
+  it("marks notes failed for a Gateway refusal or empty provider answer", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    h.refusal = {
+      code: "ai_provider_not_configured",
+      message: "Configure OpenRouter",
+      status: 503,
+    };
+    const refused = await finished("alice", "Refused");
+    expect(
+      (await call(meetingById, "GET", "alice", { params: { id: refused } }))
+        .body.meeting.status,
+    ).toBe("failed");
+    expect(logged).toHaveBeenCalledWith(
+      "[notes] failed",
+      refused,
+      expect.objectContaining({
+        message: "ai_provider_not_configured: Configure OpenRouter",
+      }),
+    );
+
+    h.refusal = null;
+    h.ai.content = "";
+    const empty = await finished("alice", "Empty");
+    expect(
+      (await call(meetingById, "GET", "alice", { params: { id: empty } })).body
+        .meeting.status,
+    ).toBe("failed");
+    expect(logged).toHaveBeenCalledWith(
+      "[notes] failed",
+      empty,
+      expect.objectContaining({ message: "OpenRouter answered no content" }),
+    );
+    logged.mockRestore();
   });
 });
 
@@ -641,6 +705,13 @@ describe("jottings", () => {
     });
     await call(finishRoute, "POST", "alice", { params: { id } });
     await settle();
+    expect(h.aiUrls.at(-1)).toBe(
+      "https://ai.test/openrouter/v1/chat/completions",
+    );
+    expect(h.aiRequests.at(-1)?.init.method).toBe("POST");
+    expect(
+      new Headers(h.aiRequests.at(-1)?.init.headers).get("content-type"),
+    ).toBe("application/json");
     const [system, user] = h.prompts.at(-1)!;
     expect(system!.content).toContain("jottings are the outline");
     expect(user!.content).toContain("## Pricing\n- raise to $20");

@@ -2,7 +2,6 @@ import {
   aiBaseUrl,
   createGatewayFetch,
   gatewayRefusal,
-  providerBaseUrl,
   refusalFromError,
 } from "@every-app/sdk/server";
 import { env } from "cloudflare:workers";
@@ -12,81 +11,30 @@ import type {
   transcriptionTokenInput,
 } from "@/api/contract";
 
-/** The streaming transcription model (OpenAI's Realtime transcription session). */
-const TRANSCRIPTION_MODEL = "gpt-live-transcribe";
-/** The fallback's model, for chunks posted to the Worker (the manifest's `ai.models`). */
-const CHUNK_MODEL = "gpt-4o-mini-transcribe";
-/** A 30 s chunk of 24 kHz PCM16 is 1.4 MB; OpenAI takes 25 MB. */
-export const MAX_CHUNK_BYTES = 25 * 1024 * 1024;
-/** Realtime client secrets live at most two hours; the Mac app re-mints past that. */
-const SECRET_SECONDS = 7200;
+/** OpenAI's audio model, reached through OpenRouter's Responses API. */
+const CHUNK_MODEL = "openai/gpt-audio-mini";
+/** A 30 s mono chunk of 24 kHz PCM16 is 1.4 MB; leave room for stereo. */
+export const MAX_CHUNK_BYTES = 5 * 1024 * 1024;
 
 /**
- * A short-lived OpenAI Realtime client secret the Mac app streams audio
- * with. Minted through the Gateway (its key, never the app's), on a path
- * both the manifest's `ai.routes` and the operator's `AI_PROXY_EXTRA_ROUTES`
- * must allow. A refusal throws `TranscriptionRefused` with the Gateway's
- * code and sentence.
+ * Compatibility endpoint for the current Mac recorder. OpenRouter does not
+ * expose OpenAI's Realtime client-secret API, so the deliberate
+ * `ai_route_not_allowed` response makes the recorder use its existing
+ * short-chunk path instead. No OpenAI credential reaches the app or Mac.
  */
 export async function mintTranscriptionToken(
-  request: Request,
-  input: z.infer<typeof transcriptionTokenInput>,
+  _request: Request,
+  _input: z.infer<typeof transcriptionTokenInput>,
 ): Promise<TranscriptionToken> {
-  const ai = openai(request);
-  const response = await ai(
-    `${providerBaseUrl("openai")}/v1/realtime/client_secrets`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        expires_after: { anchor: "created_at", seconds: SECRET_SECONDS },
-        session: {
-          type: "transcription",
-          audio: {
-            input: {
-              format: { type: "audio/pcm", rate: 24000 },
-              transcription: {
-                model: TRANSCRIPTION_MODEL,
-                // `languages` is what the reference documents and what
-                // Scrawl's working gpt-live-transcribe session sends.
-                ...(input.language ? { languages: [input.language] } : {}),
-              },
-              noise_reduction:
-                input.source === "mic" ? { type: "near_field" } : null,
-              // The Mac app decides turns itself (gpt-live-transcribe takes no VAD).
-              turn_detection: null,
-            },
-          },
-        },
-      }),
-    },
+  throw new TranscriptionRefused(
+    "ai_route_not_allowed",
+    "Realtime transcription is unavailable through OpenRouter; use audio chunks.",
+    403,
   );
-  const refused = await gatewayRefusal(response);
-  if (refused) {
-    throw new TranscriptionRefused(
-      refused.code,
-      refused.setup ?? refused.message,
-      refused.status,
-    );
-  }
-  if (!response.ok) {
-    throw new TranscriptionRefused(
-      "openai_error",
-      `OpenAI answered ${response.status}`,
-      502,
-    );
-  }
-  const body = (await response.json()) as { value: string; expires_at: number };
-  return {
-    value: body.value,
-    expiresAt: body.expires_at,
-    model: TRANSCRIPTION_MODEL,
-    sampleRate: 24000,
-  };
 }
 
-/** The Gateway's OpenAI fetch; local dev without a key throws the same refusal. */
-function openai(request: Request): ReturnType<typeof createGatewayFetch> {
+/** The Gateway's OpenRouter fetch; local dev without a key throws the same refusal. */
+function openrouter(request: Request): ReturnType<typeof createGatewayFetch> {
   try {
     return createGatewayFetch({ env, for: request });
   } catch (error) {
@@ -103,25 +51,39 @@ function openai(request: Request): ReturnType<typeof createGatewayFetch> {
 }
 
 /**
- * The fallback when the Gateway's operator hasn't allowed the Realtime
- * route: the Mac app posts a short WAV chunk, the Worker forwards it to
- * OpenAI's transcription endpoint (an inference route, always allowed) and
- * keeps the text only. The audio is read once and dropped.
+ * The Mac app posts a short WAV chunk. The Worker sends base64 audio to an
+ * OpenAI audio model through OpenRouter's allowed Responses route and keeps
+ * the returned transcript only. The audio is read once and dropped.
  */
 export async function transcribeChunk(
   request: Request,
   file: File,
   language?: string,
 ): Promise<string> {
-  const ai = openai(request);
-  const form = new FormData();
-  form.set("model", CHUNK_MODEL);
-  form.set("file", file, file.name || "chunk.wav");
-  form.set("response_format", "json");
-  if (language) form.set("language", language);
-  const response = await ai(`${aiBaseUrl("openai")}/audio/transcriptions`, {
+  const ai = openrouter(request);
+  const audio = bytesToBase64(await file.arrayBuffer());
+  const response = await ai(`${aiBaseUrl("openrouter")}/responses`, {
     method: "POST",
-    body: form,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: CHUNK_MODEL,
+      store: false,
+      input: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_text",
+              text: transcriptionInstruction(language),
+            },
+            {
+              type: "input_audio",
+              input_audio: { data: audio, format: "wav" },
+            },
+          ],
+        },
+      ],
+    }),
   });
   const refused = await gatewayRefusal(response);
   if (refused) {
@@ -133,13 +95,62 @@ export async function transcribeChunk(
   }
   if (!response.ok) {
     throw new TranscriptionRefused(
-      "openai_error",
-      `OpenAI answered ${response.status}`,
+      "openrouter_error",
+      `OpenRouter answered ${response.status}`,
       502,
     );
   }
-  const body = (await response.json()) as { text?: string };
-  return (body.text ?? "").trim();
+  const text = responseText(await response.json());
+  if (!text) {
+    throw new TranscriptionRefused(
+      "openrouter_error",
+      "OpenRouter answered no transcript",
+      502,
+    );
+  }
+  return text;
+}
+
+function transcriptionInstruction(language?: string): string {
+  const hint = language ? ` The spoken language is ${language}.` : "";
+  return `Transcribe this meeting audio accurately.${hint} Return only the transcript, with no commentary or formatting.`;
+}
+
+function bytesToBase64(buffer: ArrayBuffer): string {
+  return btoa(encodeChunks(new Uint8Array(buffer)).join(""));
+}
+
+function encodeChunks(bytes: Uint8Array): string[] {
+  if (!bytes.length) return [];
+  const size = 0x8000;
+  return [
+    String.fromCharCode(...bytes.subarray(0, size)),
+    ...encodeChunks(bytes.subarray(size)),
+  ];
+}
+
+function responseText(body: unknown): string {
+  return (
+    outputItems(body).flatMap(contentItems).map(partText).find(Boolean) ?? ""
+  );
+}
+
+function outputItems(body: unknown): unknown[] {
+  if (!body) return [];
+  const output = (body as { output?: unknown }).output;
+  return Array.isArray(output) ? output : [];
+}
+
+function contentItems(item: unknown): unknown[] {
+  if (!item) return [];
+  const content = (item as { content?: unknown }).content;
+  return Array.isArray(content) ? content : [];
+}
+
+function partText(part: unknown): string {
+  if (!part) return "";
+  const text = (part as { text?: unknown }).text;
+  return typeof text === "string" ? text.trim() : "";
 }
 
 export class TranscriptionRefused extends Error {
