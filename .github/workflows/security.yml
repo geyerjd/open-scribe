@@ -1,0 +1,111 @@
+name: Security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  program-contract:
+    name: Program contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Validate repository security contract
+        run: |
+          node scripts/security/validate-security-program.mjs --self-test
+          node scripts/security/validate-security-program.mjs
+
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+
+  dependency-scan:
+    name: OSV dependency scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Scan lockfiles
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+        with:
+          scan-args: |-
+            --recursive
+            ./
+
+  sast:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run language-specific rules
+        run: >-
+          docker run --rm -e SEMGREP_SEND_METRICS=off
+          -v "$PWD:/src" -w /src
+          semgrep/semgrep@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
+          semgrep scan --error --metrics=off --config p/typescript --config p/javascript .
+
+  zizmor:
+    name: GitHub Actions audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Audit workflows
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          annotations: true
+          online-audits: false
+          persona: auditor
+          min-severity: medium
+          min-confidence: medium
+          strict-collection: true
+          version: 1.33.1
+
+  security-required:
+    name: Required security gate
+    if: ${{ always() }}
+    needs: [program-contract, gitleaks, dependency-scan, sast, zizmor]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every security job
+        run: |
+          test "${{ needs.program-contract.result }}" = success
+          test "${{ needs.gitleaks.result }}" = success
+          test "${{ needs.dependency-scan.result }}" = success
+          test "${{ needs.sast.result }}" = success
+          test "${{ needs.zizmor.result }}" = success

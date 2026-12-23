@@ -1,0 +1,7 @@
+
+
+# AppSec control plane
+/.github/workflows/ @geyerjd
+/THREAT-MODEL.md @geyerjd
+/.security-audit/ @geyerjd
+/scripts/security/ @geyerjd
