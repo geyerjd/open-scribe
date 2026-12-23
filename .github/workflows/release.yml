@@ -15,13 +15,15 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   release:
     name: everyapp release
+    permissions:
+      contents: write
     # Releases come from the public repository only. In a private-* copy a
     # pull request still builds, as the check; nothing there publishes.
     if: github.event_name == 'pull_request' || !startsWith(github.event.repository.name, 'private-')
