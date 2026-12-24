@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "controls": [
+    {
+      "id": "static-analysis",
+      "disposition": "run",
+      "command": ["pnpm", "sustainable:static"],
+      "timeout_seconds": 300
+    },
+    {
+      "id": "baseline-tests",
+      "disposition": "run",
+      "command": ["pnpm", "sustainable:test"],
+      "timeout_seconds": 900
+    },
+    {
+      "id": "crap",
+      "disposition": "not-applicable",
+      "rationale": "This change updates dependency manifests and lockfiles without changing production functions; there are no changed functions for a CRAP measurement."
+    },
+    {
+      "id": "duplication",
+      "disposition": "not-applicable",
+      "rationale": "This change adds no production source or executable logic, so it cannot introduce a source-code clone."
+    },
+    {
+      "id": "mutation",
+      "disposition": "not-applicable",
+      "rationale": "This change updates dependency resolution only and contains no changed production declaration to mutate."
+    },
+    {
+      "id": "architecture",
+      "disposition": "not-applicable",
+      "rationale": "This change does not alter source imports, module boundaries, or dependency direction; package compatibility is enforced by type checks, tests, and the application build."
+    },
+    {
+      "id": "acceptance",
+      "disposition": "run",
+      "command": ["pnpm", "sustainable:acceptance"],
+      "timeout_seconds": 900
+    },
+    {
+      "id": "qa",
+      "disposition": "not-applicable",
+      "rationale": "No user-facing behavior changed. The dependency compatibility boundary is exercised by the complete web test suite and application build."
+    }
+  ]
+}
