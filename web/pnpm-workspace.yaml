@@ -2,3 +2,14 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: true
+
+overrides:
+  "@esbuild-kit/core-utils>esbuild": "^0.25.12"
+  cross-spawn: "^7.1.1"
+  minimatch: "^11.0.8"
+  postcss-selector-parser: "^7.1.8"
+  "semver@6": "^6.3.2"
+  "semver@7": "^7.8.6"
+  undici: "^7.30.1"
+  ws: "^8.23.0"
+  zod: "^4.6.6"
